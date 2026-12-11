@@ -71,14 +71,16 @@
  *     }
  *
  * ════════════════════════════════════════════════════════════════
- * ⚠️  架構審查標注（Architecture Review Annotations）2026-05-14 v7
+ * ⚠️  架構審查標注（Architecture Review Annotations）2026-05-15 v9
  * ════════════════════════════════════════════════════════════════
  *
  * [NOT PRODUCTION-READY] 以下問題在 production 環境仍需修補：
- * （v7 自動化審查確認：C1/C2/C3/C4 及所有 HIGH/MEDIUM 問題仍為 open；
- *   v5 新增 — L9：transferCrossShard Step 3 catch 區塊缺少 ROLLBACK，
- *   dirty connection 歸還 pool 可能造成後續請求取到帶未提交 write 的 connection；
- *   v7 無新增問題於此檔案，新增問題 L11/L12 在 redis_transfer_queue.js）
+ * （v9 自動化審查確認，2026-05-15：
+ *   C2、C3 仍為 CRITICAL open；C1、C4 已修復（recovery_worker.js）；
+ *   M18（double client.release）已修復（recovery_worker.js）；
+ *   L12（releaseOwner error propagation）已修復（redis_transfer_queue.js）；
+ *   v9 新增問題 L13：transferCrossShard Step 2 inner catch 中 toClient 缺少 ROLLBACK，
+ *   dirty connection 歸還 pool，與 L9（Step 3 fromClient）屬同類問題。）
  *
  * 1. 跨 Shard 轉帳記錄只存 fromShard（KNOWN LIMITATION — Risk: HIGH）
  *    - listByAccountId 在 toShard 上查 `WHERE to_account_id = $1`，
@@ -341,6 +343,38 @@ class TransfersRepo extends baseShardRepo {
 
         await toClient.query('COMMIT'); // COMMIT
       } catch (err) {
+        // ⚠️ [v9 — L13] Step 2 toClient 缺少 ROLLBACK（Missing ROLLBACK for toClient in Step 2 error path）
+        //
+        // 問題描述：
+        //   Step 2 的 BEGIN 已在 `await toClient.query('BEGIN')` 執行。
+        //   若此後發生錯誤（e.g. creditResult.rowCount===0 → NotFoundError JS throw，
+        //   或 lock_timeout 55P03 PG error），toClient 仍處於：
+        //     - JS throw 情境：active transaction（BEGIN 已發出，但沒有 COMMIT/ROLLBACK）
+        //     - PG error 情境：aborted transaction（PG 進入錯誤狀態，需要 ROLLBACK 才能繼續）
+        //
+        //   此 catch block 僅呼叫 `_compensateReserved`（只使用 fromClient），
+        //   然後 re-throw。外層 finally 以 `toClient.release()` 歸還 pool，
+        //   但沒有在 release 前執行 ROLLBACK，導致 dirty connection 回到 pool。
+        //
+        //   後果（Impact）：
+        //     - 下一個從 pool 取得此 connection 的請求發送 BEGIN，
+        //       PG 返回 WARNING: there is already a transaction in progress（JS throw 情境）
+        //       或 ERROR: current transaction is aborted（PG error 情境）
+        //     - 若下一個請求不先 ROLLBACK 就執行查詢，行為為未定義
+        //
+        //   風險等級：LOW — Step 2 失敗場景相對少見（toAccount 不存在 / 暫時 lock timeout），
+        //   且 pg-pool 在多數情況下能吸收，但與 L9（Step 3 fromClient）屬同類問題。
+        //
+        //   修法：在 catch 開頭加入 ROLLBACK：
+        //   ```js
+        //   catch (err) {
+        //     await toClient.query('ROLLBACK').catch(() => {}); // ← 新增，清除 dirty transaction
+        //     await this._compensateReserved({ ... });
+        //     throw err;
+        //   }
+        //   ```
+        //
+        // TODO [L13]: Add ROLLBACK for toClient in Step 2 catch block (same pattern as Step 3 L9 fix)
         await this._compensateReserved({ fromClient, fromAccountId, transferAmount, transferId });
         throw err;
       }

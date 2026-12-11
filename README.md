@@ -1697,3 +1697,103 @@ try {
 2. **C3（次優先）**：提升 `PG_SHARD_POOL_MAX` 至 `CONCURRENCY + 4`（預設 12）+ processJob 錯誤分類（PG 55P03 → retry with exponential backoff，ConflictError/NotFoundError → 直接 markFailed，超限 → DLQ）。Pool 不足造成暫時性 connection timeout 被永久失敗處理，高負載下大量合法轉帳靜默消失。
 
 3. **M18 + L12 組合**：修復 `recoverFromCredited` 的 double client.release()（change `const client` to `let client`, set to `null` after first release, guard `if (client)` in catch and finally）+ 修復 `drainQueue` finally 的 `releaseOwner` error propagation（wrap in `.catch()`）。兩個修改均在資源管理層面，改動量極小但能提升 pool 穩定性。同時實作 `X-Idempotency-Key` 防客戶端重試重複扣款（H1）。
+
+---
+
+### v9 審查（2026-05-15 自動執行）
+
+**審查範圍**：全系統高壓架構審查（6 角色），v9 對 M18 及 L12 修復狀態進行全碼驗證，並對 transferCrossShard 的連線管理做完整路徑分析。
+
+**結論：M18 與 L12 已在程式碼中完整實作修復。C2、C3 仍為 CRITICAL open。發現 1 個新問題 L13（Step 2 toClient 缺少 ROLLBACK，與 L9 屬同類問題）。**
+
+#### 重要更新：M18 與 L12 已在程式碼中修復
+
+**M18（recoverFromCredited double client.release）— ✅ FIXED（recovery_worker.js）**
+
+修復位置：`recoverFromCredited` 函數。修復方式：
+- `const client` 改為 `let client`（允許設為 null）
+- `finalizeResult.rowCount === 0` 分支：`client.release(); client = null;`（提前 release 後設為 null）
+- `catch` 區塊：`if (client) { try { await client.query('ROLLBACK'); } ... }`（null guard）
+- `finally` 區塊：`if (client) client.release();`（null guard，防止雙重 release）
+
+`✅ [M18 FIXED]` 標注已在程式碼三處確認，邏輯正確，pool 計數不再失準。
+
+**L12（drainQueue finally releaseOwner error propagation）— ✅ FIXED（redis_transfer_queue.js）**
+
+修復位置：`drainQueue` 函數 `finally` 區塊。修復方式：`releaseOwner` 包在 `.catch()` 中，log error 但不 propagate，確保後續 `llen + lpush` re-enqueue 邏輯始終執行。
+
+`✅ [L12 FIXED]` 標注已在程式碼確認，Redis 短暫中斷不再導致 job 積壓 ~20s。
+
+#### v9 新發現：L13 — Step 2 toClient 缺少 ROLLBACK（Missing ROLLBACK for toClient in Step 2 error path）
+
+**位置**：`app/repository/transfersRepo.js` — `transferCrossShard` 函數，Step 2 inner catch 區塊
+
+**問題說明**：
+
+`transferCrossShard` 的 Step 2 inner try block 在 `await toClient.query('BEGIN')` 之後可能因以下原因拋出：
+- **JS throw**：`creditResult.rowCount === 0`（toAccount 不存在）→ `throw new NotFoundError()`，PG transaction 仍為 active（BEGIN 已發出，沒有任何 COMMIT/ROLLBACK）
+- **PG error**：`lock_timeout` 55P03 → PG transaction 進入 aborted 狀態，需要 ROLLBACK 才能正常使用
+
+Step 2 inner catch block 僅呼叫 `_compensateReserved`（只使用 `fromClient`），然後 re-throw。錯誤最終傳至外層 `finally`：
+
+```js
+} finally {
+  if (fromClient) fromClient.release();
+  if (toClient)   toClient.release();  // ← 沒有先 ROLLBACK
+}
+```
+
+`toClient.release()` 在沒有 ROLLBACK 的情況下將一個帶有活躍（或 aborted）transaction 的 dirty connection 歸還給 pg pool。
+
+**為什麼危險**：pg-pool 不自動 ROLLBACK。下一個從 pool 取得此 connection 的請求：
+- JS throw 情境：呼叫 BEGIN 收到 `WARNING: there is already a transaction in progress`；若直接執行 queries，行為在舊 transaction context 中執行，可能讀到或寫入意外狀態。
+- PG error 情境：任何 query 直到 ROLLBACK 之前都失敗，回傳 `ERROR: current transaction is aborted, commands ignored until end of transaction block`。
+
+**觸發條件**：
+1. toAccount 不存在（常見：帳號已刪除或 ID 輸入錯誤）
+2. toShard lock_timeout（高並發下有概率發生）
+
+**怎麼修**：在 Step 2 inner catch 開頭加入 ROLLBACK：
+```js
+} catch (err) {
+  await toClient.query('ROLLBACK').catch(() => {}); // ← 清除 dirty transaction
+  await this._compensateReserved({ fromClient, fromAccountId, transferAmount, transferId });
+  throw err;
+}
+```
+
+**修正 tradeoff**：無，這是純粹的 bug fix，不影響業務邏輯，只確保歸還 pool 的 connection 是乾淨的。
+
+**面試官可能追問**：「transferCrossShard 有哪些 dirty connection 風險？」→ L9（Step 3 fromClient）和 L13（Step 2 toClient）都是同類問題。根本模式是：BEGIN 後的 JS throw 沒有配對 ROLLBACK。防禦性修法是每個 try/catch 都在 catch 開頭 ROLLBACK。
+
+**Risk level**：LOW — Step 2 失敗場景（toAccount 不存在 / 暫時 lock timeout）相對少見，且 pg-pool 的後續請求通常能透過自己的 BEGIN/ROLLBACK 恢復正常狀態，但 dirty connection 傳播是未定義行為。與 L9 屬同類問題。
+
+`⚠️ [v9 — L13]` 標注已加入 `app/repository/transfersRepo.js` Step 2 inner catch 區塊。
+
+#### 問題計數更新（v9 最終狀態）
+
+| 等級 | v8 | v9 | 備注 |
+|------|----|----|------|
+| ✅ 已修復 | 8 | **10** | +M18、+L12 |
+| 🔴 Critical | 2 | 2 | C2、C3 仍為 open；不變 |
+| 🟠 High | 7 | 7 | 不變 |
+| 🟡 Medium | 18 | 18 | 不變（M18 已修復，從 open 移至 fixed）|
+| 🟢 Low | 12 | **13** | +L13（Step 2 toClient 缺少 ROLLBACK）|
+| **合計（open）** | **39** | **38** | -M18、-L12（修復），+L13（新發現）|
+
+#### v9 確認：現存 Critical 問題（2 個）
+
+| # | 問題 | 狀態 |
+|---|------|------|
+| C1 | `recoverFromCredited` race condition — 撤銷已完成轉帳 | ✅ 已修復 |
+| C2 | Transfer API 無身份驗證 — 任意帳號資金可被轉移 | 🔴 仍為 CRITICAL |
+| C3 | PG pool=5 vs CONCURRENCY=8 — connection timeout → 永久失敗 | 🔴 仍為 CRITICAL |
+| C4 | `recoverFromReserved` race condition — 同 C1（RESERVED 路徑）| ✅ 已修復 |
+
+#### v9 最重要的 3 個待修問題
+
+1. **C2（最高優先，仍未修復）**：Transfer API 加入 JWT 身份驗證 + fromId 所有權確認（查 Meta DB `account_shards WHERE account_id=$1 AND user_id=$2`）。無此保護系統對公網完全開放，任何人可轉移任意帳號資金。
+
+2. **C3（次優先，仍未修復）**：提升 `PG_SHARD_POOL_MAX` 至 `CONCURRENCY + 4`（預設 12）+ processJob 錯誤分類（PG 55P03 → retry with exponential backoff，ConflictError/NotFoundError → 直接 markFailed，超限 → DLQ）。
+
+3. **L9 + L13 組合修復（骯髒連線清理）**：在 `transferCrossShard` Step 3 catch（L9）和 Step 2 inner catch（L13）各加入 `await client.query('ROLLBACK').catch(() => {});`，確保所有 error path 歸還 pool 的 connection 都是乾淨的。兩個修改均不影響業務邏輯，改動量最小，但能防止 dirty connection 傳播造成不相關請求的未定義行為。
