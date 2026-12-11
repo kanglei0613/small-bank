@@ -26,6 +26,8 @@
 #                            false = concurrent drain（對比壓測用，~1/batchSize 成功率）
 #                            (default true)
 
+name: small-bank
+
 x-pg-common: &pg-common
   image: postgres:17
   restart: unless-stopped
